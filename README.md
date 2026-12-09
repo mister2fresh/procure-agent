@@ -2,7 +2,30 @@
 
 [![CI](https://github.com/mister2fresh/procure-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/mister2fresh/procure-agent/actions/workflows/ci.yml)
 
-A manufacturing-ops AI agent for SMB procurement workflows. Quote reconciliation ships first; supplier onboarding, product master, and BOM creation share the same architecture and ship behind it.
+Reads a supplier quote, checks every line against the product catalog and the last price paid, and holds the quote for a buyer's decision before anything moves downstream.
+
+## What it does, in purchasing terms
+
+Quotes come in however the supplier sends them: a PDF-style table, an email, a spreadsheet with its own column names, a Word file, a forwarded `.eml`. The agent pulls each line out (SKU, description, quantity, unit, pack size, price, currency, terms) and finds the item in the catalog it refers to. It tries the supplier's part number first, then the part number the buyer asked for, then near-miss spellings and descriptions. A line with no close enough match is left unmatched for the buyer to place.
+
+Each matched line is compared with what was last paid for that item, and flagged when:
+
+- the price is more than 10% off the last price paid
+- the currency differs (a quote in Canadian dollars against a USD history)
+- the pack size differs (a 44 lb bag offered against a 50 lb bag ordered)
+- the unit of measure differs
+
+Small formatting differences, like `5kg pail` against `5 kg pail`, don't raise a flag.
+
+Nothing goes further until a buyer approves, rejects, or reassigns each line. Reassigning a line to a different catalog item re-runs the checks against that item, so a slip on the reassignment shows up before the line is accepted.
+
+The test quotes are built from purchasing work at two manufacturers: substituted SKUs, supplier typos, tier pricing, revised quotes, foreign-currency lines, and units buried in part numbers.
+
+A hosted demo ran from May to October 2026 and has been taken down. Everything still runs locally against the included sample quotes (see *Local development*). The rest of this README is the engineering detail.
+
+## How it works
+
+Quote reconciliation is the workflow built here. Supplier onboarding, product master, and BOM creation share the same architecture and are scoped, not scheduled (see *What ships next*).
 
 The reference workflow takes a supplier quote in mixed format (PDF-style tabular, prose email, non-standard CSV, docx, `.eml`), extracts a structured `Quote`, matches every line against the product master, flags divergences from the last reference (price, currency, pack size, UoM), and pauses for a human approval before any state change downstream. Test cases derive from real procurement experience at two manufacturers. The edge cases (substituted SKUs, UoM-in-SKU-stem, tier prices, revised-quote refs, IBC sizing, locale-formatted dates) are not synthetic guesses.
 
@@ -47,11 +70,11 @@ State is a `TypedDict` with `messages: Annotated[list[dict], operator.add]`. Nod
 
 **Frontend (web service).** Next.js 16 (App Router, server components by default), TypeScript strict, Tailwind v4, shadcn/ui (base-ui-backed), Zod 4 as the FE single source of truth, Biome. Server actions for mutations; the browser never speaks directly to FastAPI. Next.js proxies through explicit Route Handlers (Railway's private network is IPv6-only, and `next.config.ts` rewrites resolve through Node's legacy `dns.lookup` which doesn't reach v6-only hosts; see *Failure mode* below).
 
-**Deploy.** Two Railway services from this repo, one Railway-Postgres plugin, single public URL on the web service. Each service has its own Dockerfile + `railway.toml`. CORS is moot in prod (same-origin); local dev uses an explicit allowlist for direct browser pokes against the API.
+**Deploy (retired).** From May to October 2026 the app ran as two Railway services from this repo, with one Railway-Postgres plugin and a single public URL on the web service. Each service had its own Dockerfile + `railway.toml`, and both are still in the repo. CORS was moot in prod (same-origin); local dev uses an explicit allowlist for direct browser pokes against the API. The Railway project was deleted in October 2026; the teardown and its reasoning are logged in `docs/build_log.md`.
 
 ## Design decisions
 
-**Speak in primitives, not framework abstractions.** The graph is hand-wired (`StateGraph`, `add_node`, `add_conditional_edges`, `add_edge`) rather than `create_react_agent`. The `tools` node is a literal port of the from-scratch loop's dispatch comprehension, not `ToolNode`. Adopting `ToolNode` would have meant wrapping the existing Anthropic-native message blocks and rewiring an already-tuned prompt path. The mapping from loop to graph reads as a refactor, not a rewrite. (Walked end-to-end in `docs/from_primitives_to_langgraph.md`.)
+**Speak in primitives, not framework abstractions.** The graph is hand-wired (`StateGraph`, `add_node`, `add_conditional_edges`, `add_edge`) rather than `create_react_agent`. The `tools` node is a literal port of the from-scratch loop's dispatch comprehension, not `ToolNode`. Adopting `ToolNode` would have meant wrapping the existing Anthropic-native message blocks and rewiring an already-tuned prompt path. The mapping from loop to graph reads as a refactor, not a rewrite. (Walked end-to-end in the *graph.py concept mapping* entry of `docs/build_log.md`.)
 
 **Reconciliation splits into identity and divergence.** `match` decides which catalog product a quote line refers to (cascade through five SKU/description tiers, UNMATCHED on fallthrough). `flag` decides where the matched offer diverges from our last reference. Splitting them earns trace separability (each is its own LangSmith span), independent eval scoring (identity precision vs. divergence-emission precision), and a HITL surface that can render identity decisions and divergence flags as two distinct sections. A merged `reconcile` would have hidden which decision a regression came from.
 
@@ -75,7 +98,7 @@ State is a `TypedDict` with `messages: Annotated[list[dict], operator.add]`. Nod
 
 A pytest-driven harness (`evals/run.py`) runs the full graph against every fixture in `data/synthetic_quotes/` with a paired `.expected.json` golden, compares predicted vs. golden field-by-field through a tolerance comparator (`evals/comparator.py`), and writes a timestamped artifact under `evals/runs/`. The comparator buckets each field into `match` / `format_drift` (whitespace-only on prose fields, numeric Decimal equality on money) / `value_mismatch`, and pairs line items by `(requested_sku, supplier_sku, quantity)` with bucket-then-positional fallback for collision cases.
 
-Locked baseline (Claude Haiku 4.5 extraction, 15 fixtures, 70 line items, artifact `evals/runs/20260506T181606Z.json`):
+Locked baseline (Claude Haiku 4.5 extraction, 15 fixtures, 70 line items, run `20260506T181606Z`; run artifacts aren't committed, so rerun the harness to reproduce):
 
 | Metric | Value |
 | --- | --- |
@@ -171,7 +194,7 @@ Architecture supports four workflows; quote reconciliation is the reference impl
 
 **Roadmap-only fifth workflow: inventory reorder + PO generation.** Monitors on-hand quantities in QBO/Fishbowl/NetSuite, recalculates reorder points from sales velocity and lead time, drafts outbound POs, emails vendors after human approval. Architecture supports it; ERP integration adds real dependency cost so it isn't committed to a date. Strong market signal for non-Shopify SMB pain. Flagged here, not promised.
 
-Other deferred items are tracked in `procure-agent-handoff.md` under *Post-ship backlog* (random fresh-quote generator, file upload, NextAuth, multi-tenant scoping, real-time SSE progress, MCP server wrap, persisted `quotes` + `quote_line_items` write-through).
+Other deferred items from the post-ship backlog (random fresh-quote generator, file upload, NextAuth, multi-tenant scoping, real-time SSE progress, MCP server wrap, persisted `quotes` + `quote_line_items` write-through).
 
 ## Repository layout
 
@@ -182,8 +205,8 @@ data/prompt_examples/   held-out demo fixture for the system-prompt few-shot
 data/inventory/         reference inventory CSV (146 rows, seeds the products table)
 migrations/             hand-rolled SQL migrations (lexically ordered)
 scripts/                migration runner + seed generator + bootstrap_prod_db
-evals/                  pytest-driven eval harness + golden set + frozen run artifacts
+evals/                  pytest-driven eval harness + comparator (goldens live beside the fixtures)
 tests/                  unit tests
-docs/                   build_log.md, from_primitives_to_langgraph.md
-web/                    Next.js frontend (separate Railway service)
+docs/                   build_log.md (dated decision log, including the graph.py concept mapping)
+web/                    Next.js frontend (ran as a separate Railway service until October 2026)
 ```
